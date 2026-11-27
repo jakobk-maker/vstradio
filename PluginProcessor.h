@@ -2,8 +2,57 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <vector>
+
+//==============================================================================
+// A saved station or podcast (or, for episodes, a title + audio URL).
+struct Entry
+{
+    juce::String name;
+    juce::String url;
+};
+
+//==============================================================================
+// Saved stations and podcasts, stored in ~/.config/NetRadio/library.json so
+// they are shared by every project and every instance of the plugin.
+class Library
+{
+public:
+    Library() { load(); }
+
+    void load();
+    void save() const;
+
+    juce::Array<Entry> stations;
+    juce::Array<Entry> podcasts;
+
+    static juce::File getFile();
+};
+
+//==============================================================================
+// Downloads a podcast RSS feed (using curl) and extracts the episodes.
+class FeedFetcher : public juce::Thread
+{
+public:
+    // Called on the fetch thread. Hop to the message thread inside the callback.
+    using Callback = std::function<void (juce::Array<Entry> episodes, juce::String error)>;
+
+    FeedFetcher() : juce::Thread ("NetRadio feed fetcher") {}
+    ~FeedFetcher() override { cancel(); }
+
+    void fetch (const juce::String& feedUrl, Callback onDone);
+    void cancel();
+
+    void run() override;
+
+private:
+    juce::String url;
+    Callback callback;
+    juce::CriticalSection procLock;
+    std::unique_ptr<juce::ChildProcess> proc;
+};
 
 //==============================================================================
 // Runs ffmpeg as a child process, decodes the stream to 32-bit float stereo at
@@ -11,12 +60,13 @@
 class StreamReader : public juce::Thread
 {
 public:
-    enum State { Stopped = 0, Connecting, Receiving, Retrying, Failed };
+    enum State { Stopped = 0, Connecting, Receiving, Retrying, Failed, Finished };
 
     StreamReader (juce::AbstractFifo& fifoToFill, std::vector<float>& storageToFill);
     ~StreamReader() override;
 
-    void begin (const juce::String& streamUrl, double hostSampleRate);
+    // reconnectWhenEnded = true for live radio, false for podcast episodes.
+    void begin (const juce::String& streamUrl, double hostSampleRate, bool reconnectWhenEnded);
     void stop();
     int getState() const { return state.load(); }
 
@@ -29,6 +79,7 @@ private:
     std::vector<float>& storage;
     juce::String url;
     double sampleRate = 44100.0;
+    bool reconnect = true;
     std::atomic<int> state { Stopped };
 
     juce::CriticalSection procLock;
@@ -66,14 +117,16 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     // Called from the editor / message thread
-    void startStream (const juce::String& url);
+    void startStream (const juce::String& url, const juce::String& title = {}, bool live = true);
     void stopStream();
     bool isWanted() const { return wantPlay.load(); }
     bool isPrimed() const { return primed.load(); }
     int getReaderState() const { return reader.getState(); }
     juce::String getUrl() const;
+    juce::String getTitle() const;
 
     juce::AudioProcessorValueTreeState apvts;
+    Library library;   // message thread only
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
@@ -87,6 +140,8 @@ private:
     StreamReader reader { fifo, storage };
 
     juce::String currentUrl;
+    juce::String currentTitle;
+    bool currentLive = true;
     double currentSampleRate = 0.0;
 
     std::atomic<bool> wantPlay { false };

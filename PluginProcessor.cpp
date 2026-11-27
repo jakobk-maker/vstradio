@@ -3,6 +3,200 @@
 
 #include <cstring>
 
+static const char* kUserAgent = "Mozilla/5.0 (X11; Linux x86_64) NetRadio";
+
+//==============================================================================
+// Library
+//==============================================================================
+juce::File Library::getFile()
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+               .getChildFile ("NetRadio")
+               .getChildFile ("library.json");
+}
+
+void Library::load()
+{
+    stations.clear();
+    podcasts.clear();
+
+    const auto file = getFile();
+
+    if (! file.existsAsFile())
+    {
+        // First run: start with the stations we already know work.
+        stations.add ({ "RTS La Premiere", "http://stream.srg-ssr.ch/srgssr/la-1ere/mp3/128" });
+        stations.add ({ "SRF 4 News", "http://stream.srg-ssr.ch/srgssr/srf4news/mp3/128" });
+        stations.add ({ "RFI Monde (French)", "http://live02.rfi.fr/rfimonde-32.mp3" });
+        save();
+        return;
+    }
+
+    const juce::var parsed = juce::JSON::parse (file);
+
+    auto readList = [] (const juce::var& v, juce::Array<Entry>& out)
+    {
+        if (auto* arr = v.getArray())
+        {
+            for (auto& item : *arr)
+            {
+                Entry e;
+                e.name = item["name"].toString();
+                e.url = item["url"].toString();
+                if (e.url.isNotEmpty())
+                    out.add (e);
+            }
+        }
+    };
+
+    readList (parsed["stations"], stations);
+    readList (parsed["podcasts"], podcasts);
+}
+
+void Library::save() const
+{
+    auto toVar = [] (const juce::Array<Entry>& list)
+    {
+        juce::Array<juce::var> arr;
+
+        for (auto& e : list)
+        {
+            auto* o = new juce::DynamicObject();
+            o->setProperty ("name", e.name);
+            o->setProperty ("url", e.url);
+            arr.add (juce::var (o));
+        }
+
+        return juce::var (arr);
+    };
+
+    auto* root = new juce::DynamicObject();
+    root->setProperty ("stations", toVar (stations));
+    root->setProperty ("podcasts", toVar (podcasts));
+
+    const auto file = getFile();
+    file.getParentDirectory().createDirectory();
+    file.replaceWithText (juce::JSON::toString (juce::var (root)));
+}
+
+//==============================================================================
+// FeedFetcher
+//==============================================================================
+static void parseFeed (const juce::String& text, juce::Array<Entry>& out, juce::String& error)
+{
+    auto doc = juce::XmlDocument::parse (text);
+
+    if (doc == nullptr)
+    {
+        error = "Couldn't read the feed (not valid RSS/XML)";
+        return;
+    }
+
+    auto* channel = doc->getChildByName ("channel");
+
+    if (channel == nullptr)
+    {
+        error = "No episodes found (not an RSS podcast feed)";
+        return;
+    }
+
+    for (auto* item : channel->getChildWithTagNameIterator ("item"))
+    {
+        auto* enclosure = item->getChildByName ("enclosure");
+        if (enclosure == nullptr)
+            continue;
+
+        const auto audioUrl = enclosure->getStringAttribute ("url").trim();
+        if (! (audioUrl.startsWithIgnoreCase ("http://") || audioUrl.startsWithIgnoreCase ("https://")))
+            continue;
+
+        auto title = item->getChildElementAllSubText ("title", juce::String()).trim();
+        if (title.isEmpty())
+            title = audioUrl;
+
+        Entry e;
+        e.name = title;
+        e.url = audioUrl;
+        out.add (e);
+
+        if (out.size() >= 200)
+            break;
+    }
+
+    if (out.isEmpty())
+        error = "No episodes found in this feed";
+}
+
+void FeedFetcher::fetch (const juce::String& feedUrl, Callback onDone)
+{
+    cancel();
+    url = feedUrl;
+    callback = std::move (onDone);
+    startThread();
+}
+
+void FeedFetcher::cancel()
+{
+    signalThreadShouldExit();
+    {
+        const juce::ScopedLock sl (procLock);
+        if (proc != nullptr)
+            proc->kill();
+    }
+    stopThread (4000);
+}
+
+void FeedFetcher::run()
+{
+    juce::Array<Entry> episodes;
+    juce::String error;
+    bool started = false;
+
+    juce::StringArray args { "curl", "-fsSL", "-A", kUserAgent,
+                             "--max-time", "25", "--max-filesize", "20000000",
+                             "--proto", "=http,https", "--proto-redir", "=http,https",
+                             "--", url };
+    {
+        const juce::ScopedLock sl (procLock);
+        if (threadShouldExit())
+            return;
+
+        proc = std::make_unique<juce::ChildProcess>();
+        started = proc->start (args, juce::ChildProcess::wantStdOut);
+
+        if (! started)
+            proc.reset();
+    }
+
+    if (! started)
+    {
+        error = "Couldn't run curl. Install it with: sudo apt install curl";
+    }
+    else
+    {
+        const juce::String text = proc->readAllProcessOutput();
+
+        {
+            const juce::ScopedLock sl (procLock);
+            proc.reset();
+        }
+
+        if (threadShouldExit())
+            return;
+
+        if (text.isEmpty())
+            error = "Couldn't download the feed (check the URL, and that curl is installed)";
+        else
+            parseFeed (text, episodes, error);
+    }
+
+    if (threadShouldExit())
+        return;
+
+    if (callback)
+        callback (episodes, error);
+}
+
 //==============================================================================
 // StreamReader
 //==============================================================================
@@ -16,11 +210,12 @@ StreamReader::~StreamReader()
     stop();
 }
 
-void StreamReader::begin (const juce::String& streamUrl, double hostSampleRate)
+void StreamReader::begin (const juce::String& streamUrl, double hostSampleRate, bool reconnectWhenEnded)
 {
     jassert (! isThreadRunning());
     url = streamUrl;
     sampleRate = hostSampleRate;
+    reconnect = reconnectWhenEnded;
     state = Connecting;
     startThread();
 }
@@ -68,30 +263,47 @@ void StreamReader::run()
     juce::HeapBlock<float> floats (bufferFloats);
     int failures = 0;
 
+    auto idleUntilStopped = [this]
+    {
+        while (! threadShouldExit())
+            wait (500);
+    };
+
     while (! threadShouldExit())
     {
+        juce::StringArray args { "ffmpeg", "-nostdin", "-loglevel", "quiet",
+                                 "-user_agent", kUserAgent,
+                                 "-reconnect", "1", "-reconnect_streamed", "1",
+                                 "-reconnect_delay_max", "5",
+                                 "-i", url,
+                                 "-vn", "-f", "f32le", "-ac", "2",
+                                 "-ar", juce::String (juce::roundToInt (sampleRate)),
+                                 "pipe:1" };
+        bool started = false;
         {
             const juce::ScopedLock sl (procLock);
             if (threadShouldExit())
                 break;
 
             proc = std::make_unique<juce::ChildProcess>();
+            started = proc->start (args, juce::ChildProcess::wantStdOut);
 
-            juce::StringArray args { "ffmpeg", "-nostdin", "-loglevel", "quiet",
-                                     "-reconnect", "1", "-reconnect_streamed", "1",
-                                     "-reconnect_delay_max", "5",
-                                     "-i", url,
-                                     "-vn", "-f", "f32le", "-ac", "2",
-                                     "-ar", juce::String (juce::roundToInt (sampleRate)),
-                                     "pipe:1" };
-
-            if (! proc->start (args, juce::ChildProcess::wantStdOut))
-            {
+            if (! started)
                 proc.reset();
-                state = Failed;
-                wait (2500);
-                continue;
+        }
+
+        if (! started)
+        {
+            state = Failed;
+
+            if (! reconnect)
+            {
+                idleUntilStopped();
+                break;
             }
+
+            wait (2500);
+            continue;
         }
 
         state = Connecting;
@@ -133,6 +345,14 @@ void StreamReader::run()
 
         if (threadShouldExit())
             break;
+
+        if (! reconnect)
+        {
+            // Podcast episode: play once, then stay idle (no looping).
+            state = gotData ? Finished : Failed;
+            idleUntilStopped();
+            break;
+        }
 
         if (! gotData)
             ++failures;
@@ -191,13 +411,15 @@ void NetRadioProcessor::restartLocked()
     }
 
     if (wantPlay.load() && currentUrl.isNotEmpty() && currentSampleRate > 0.0)
-        reader.begin (currentUrl, currentSampleRate);
+        reader.begin (currentUrl, currentSampleRate, currentLive);
 }
 
-void NetRadioProcessor::startStream (const juce::String& url)
+void NetRadioProcessor::startStream (const juce::String& url, const juce::String& title, bool live)
 {
     const juce::ScopedLock sl (control);
     currentUrl = url.trim();
+    currentTitle = title;
+    currentLive = live;
     wantPlay = currentUrl.isNotEmpty();
     restartLocked();
 }
@@ -214,6 +436,12 @@ juce::String NetRadioProcessor::getUrl() const
 {
     const juce::ScopedLock sl (control);
     return currentUrl;
+}
+
+juce::String NetRadioProcessor::getTitle() const
+{
+    const juce::ScopedLock sl (control);
+    return currentTitle;
 }
 
 void NetRadioProcessor::prepareToPlay (double sampleRate, int)
@@ -257,7 +485,7 @@ void NetRadioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     if (ready < numSamples)
     {
-        primed = false;   // underrun: go silent and re-buffer
+        primed = false;   // underrun (or end of an episode): go silent and re-buffer
         return;
     }
 
@@ -296,6 +524,8 @@ void NetRadioProcessor::getStateInformation (juce::MemoryBlock& destData)
     {
         const juce::ScopedLock sl (control);
         state.setProperty ("url", currentUrl, nullptr);
+        state.setProperty ("title", currentTitle, nullptr);
+        state.setProperty ("live", currentLive, nullptr);
         state.setProperty ("play", wantPlay.load(), nullptr);
     }
 
@@ -313,16 +543,20 @@ void NetRadioProcessor::setStateInformation (const void* data, int sizeInBytes)
             apvts.replaceState (tree);
 
             const juce::String url = tree.getProperty ("url").toString();
+            const juce::String title = tree.getProperty ("title").toString();
+            const bool live = (bool) tree.getProperty ("live", true);
             const bool play = (bool) tree.getProperty ("play", false);
 
             if (url.isNotEmpty() && play)
             {
-                startStream (url);
+                startStream (url, title, live);
             }
             else
             {
                 const juce::ScopedLock sl (control);
                 currentUrl = url;
+                currentTitle = title;
+                currentLive = live;
             }
         }
     }
