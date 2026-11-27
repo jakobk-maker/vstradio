@@ -14,10 +14,10 @@ FetchContent_MakeAvailable(JUCE)
 juce_add_plugin(NetRadio
     COMPANY_NAME "Local"
     PLUGIN_MANUFACTURER_CODE Locl
-    PLUGIN_CODE Nrad
+    PLUGIN_CODE Nrd2
     FORMATS VST3 LV2 Standalone
-    PRODUCT_NAME "NetRadio"
-    LV2URI "https://example.com/plugins/netradio"
+    PRODUCT_NAME "NetRadio2"
+    LV2URI "https://example.com/plugins/netradio2"
     IS_SYNTH TRUE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
