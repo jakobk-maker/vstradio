@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(NetRadio VERSION 0.1.0)
+project(NetRadio VERSION 0.3.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,10 +14,10 @@ FetchContent_MakeAvailable(JUCE)
 juce_add_plugin(NetRadio
     COMPANY_NAME "Local"
     PLUGIN_MANUFACTURER_CODE Locl
-    PLUGIN_CODE Nrd2
+    PLUGIN_CODE Nrd3
     FORMATS VST3 LV2 Standalone
-    PRODUCT_NAME "NetRadio2"
-    LV2URI "https://example.com/plugins/netradio2"
+    PRODUCT_NAME "NetRadio3"
+    LV2URI "https://example.com/plugins/netradio3"
     IS_SYNTH TRUE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE

@@ -39,6 +39,52 @@ public:
     }
 };
 
+//==============================================================================
+// The controls for one deck.
+class DeckPanel : public juce::Component,
+                  public juce::FileDragAndDropTarget
+{
+public:
+    DeckPanel (NetRadioProcessor& p, int deckIndex);
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void mouseDown (const juce::MouseEvent&) override;
+
+    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
+    void filesDropped (const juce::StringArray& files, int x, int y) override;
+
+    void refresh();
+    void setSelected (bool shouldBeSelected);
+
+    std::function<void (int)> onSelected;
+
+private:
+    using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
+
+    juce::String statusText() const;
+    static juce::String formatTime (double seconds);
+
+    NetRadioProcessor& proc;
+    const int index;
+    bool selected = false;
+
+    juce::TextButton selectButton;
+    juce::Label infoLabel, volLabel, speedLabel;
+    juce::TextButton playStopButton { "Stop" };
+    juce::ToggleButton muteButton { "Mute" };
+    juce::ToggleButton keepPitchButton { "Keep pitch" };
+    juce::Slider volumeSlider, speedSlider;
+
+    // declared after the controls so they are destroyed first
+    std::unique_ptr<SliderAttachment> volumeAttachment, speedAttachment;
+    std::unique_ptr<ButtonAttachment> muteAttachment, keepAttachment;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DeckPanel)
+};
+
+//==============================================================================
 class NetRadioEditor : public juce::AudioProcessorEditor,
                        private juce::Timer
 {
@@ -54,27 +100,36 @@ private:
 
     void timerCallback() override;
     void setPage (Page);
+    void setTargetDeck (int index);
     void refreshLists();
     void showMessage (const juce::String& text);
-    void playUrl (const juce::String& url, const juce::String& title, bool live);
-    void startFromBox();
+    void playOnTarget();
+    void playEntry (const Entry& entry, bool live);
+    void browseForFile();
     void saveEntry (juce::Array<Entry>& list);
     void removeSelected (juce::Array<Entry>& list, juce::ListBox& box);
     void fetchEpisodes (const juce::String& feedUrl);
-    juce::String statusText() const;
     static bool isHttpUrl (const juce::String& s);
+    static juce::File resolveLocalPath (const juce::String& s);
 
     NetRadioProcessor& proc;
     Page page = Page::stations;
+    int targetDeck = 0;
 
-    // Top controls
+    // Source row
     juce::TextEditor nameBox, urlBox;
     juce::TextButton pasteButton { "Paste" };
-    juce::TextButton playButton { "Play" };
+    juce::TextButton browseButton { "Browse file..." };
+    juce::TextButton playButton { "Play on channel 1" };
+    juce::ToggleButton liveToggle { "Live stream" };
     juce::Label statusLabel;
-    juce::Label volumeLabel;
-    juce::Slider volumeSlider;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> volumeAttachment;
+    juce::Label masterLabel;
+    juce::Slider masterSlider;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> masterAttachment;
+    std::unique_ptr<juce::FileChooser> chooser;
+
+    // Decks
+    juce::OwnedArray<DeckPanel> panels;
 
     // Page selector
     juce::TextButton stationsTab { "Stations" };

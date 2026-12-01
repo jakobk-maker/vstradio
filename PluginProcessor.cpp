@@ -5,6 +5,11 @@
 
 static const char* kUserAgent = "Mozilla/5.0 (X11; Linux x86_64) NetRadio";
 
+static bool isHttpSource (const juce::String& s)
+{
+    return s.startsWithIgnoreCase ("http://") || s.startsWithIgnoreCase ("https://");
+}
+
 //==============================================================================
 // Library
 //==============================================================================
@@ -107,7 +112,7 @@ static void parseFeed (const juce::String& text, juce::Array<Entry>& out, juce::
             continue;
 
         const auto audioUrl = enclosure->getStringAttribute ("url").trim();
-        if (! (audioUrl.startsWithIgnoreCase ("http://") || audioUrl.startsWithIgnoreCase ("https://")))
+        if (! isHttpSource (audioUrl))
             continue;
 
         auto title = item->getChildElementAllSubText ("title", juce::String()).trim();
@@ -200,8 +205,8 @@ void FeedFetcher::run()
 //==============================================================================
 // StreamReader
 //==============================================================================
-StreamReader::StreamReader (juce::AbstractFifo& fifoToFill, std::vector<float>& storageToFill)
-    : juce::Thread ("NetRadio reader"), fifo (fifoToFill), storage (storageToFill)
+StreamReader::StreamReader (FrameRing& ringToFill)
+    : juce::Thread ("NetRadio reader"), ring (ringToFill)
 {
 }
 
@@ -210,12 +215,15 @@ StreamReader::~StreamReader()
     stop();
 }
 
-void StreamReader::begin (const juce::String& streamUrl, double hostSampleRate, bool reconnectWhenEnded)
+void StreamReader::begin (const juce::String& source, bool live, double hostSampleRate,
+                          double startSeconds, double tempo)
 {
     jassert (! isThreadRunning());
-    url = streamUrl;
+    sourceToPlay = source;
+    isLive = live;
     sampleRate = hostSampleRate;
-    reconnect = reconnectWhenEnded;
+    startAt = startSeconds;
+    atempo = tempo;
     state = Connecting;
     startThread();
 }
@@ -238,22 +246,16 @@ void StreamReader::push (const float* data, int numFrames)
 
     while (done < numFrames && ! threadShouldExit())
     {
-        int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-        fifo.prepareToWrite (numFrames - done, s1, n1, s2, n2);
+        const int space = (int) juce::jmin ((juce::int64) (numFrames - done), ring.writable());
 
-        if (n1 + n2 == 0)
+        if (space <= 0)
         {
             wait (10);   // buffer full: wait for the audio thread to drain it
             continue;
         }
 
-        if (n1 > 0)
-            std::memcpy (&storage[(size_t) s1 * 2], data + (size_t) done * 2, sizeof (float) * 2 * (size_t) n1);
-        if (n2 > 0)
-            std::memcpy (&storage[(size_t) s2 * 2], data + (size_t) (done + n1) * 2, sizeof (float) * 2 * (size_t) n2);
-
-        fifo.finishedWrite (n1 + n2);
-        done += n1 + n2;
+        ring.write (data + (size_t) done * 2, space);
+        done += space;
     }
 }
 
@@ -269,16 +271,52 @@ void StreamReader::run()
             wait (500);
     };
 
+    const bool http = isHttpSource (sourceToPlay);
+
     while (! threadShouldExit())
     {
-        juce::StringArray args { "ffmpeg", "-nostdin", "-loglevel", "quiet",
-                                 "-user_agent", kUserAgent,
-                                 "-reconnect", "1", "-reconnect_streamed", "1",
-                                 "-reconnect_delay_max", "5",
-                                 "-i", url,
-                                 "-vn", "-f", "f32le", "-ac", "2",
-                                 "-ar", juce::String (juce::roundToInt (sampleRate)),
-                                 "pipe:1" };
+        juce::StringArray args;
+        args.add ("ffmpeg");
+        args.add ("-nostdin");
+        args.add ("-loglevel");
+        args.add ("quiet");
+
+        if (http)
+        {
+            args.add ("-user_agent");
+            args.add (kUserAgent);
+            args.add ("-reconnect");
+            args.add ("1");
+            args.add ("-reconnect_streamed");
+            args.add ("1");
+            args.add ("-reconnect_delay_max");
+            args.add ("5");
+        }
+
+        if (! isLive && startAt > 0.5)
+        {
+            args.add ("-ss");
+            args.add (juce::String (startAt, 3));
+        }
+
+        args.add ("-i");
+        args.add (http ? sourceToPlay : "file:" + sourceToPlay);
+        args.add ("-vn");
+
+        if (std::abs (atempo - 1.0) > 0.005)
+        {
+            args.add ("-af");
+            args.add ("atempo=" + juce::String (atempo, 4));
+        }
+
+        args.add ("-f");
+        args.add ("f32le");
+        args.add ("-ac");
+        args.add ("2");
+        args.add ("-ar");
+        args.add (juce::String (juce::roundToInt (sampleRate)));
+        args.add ("pipe:1");
+
         bool started = false;
         {
             const juce::ScopedLock sl (procLock);
@@ -296,7 +334,7 @@ void StreamReader::run()
         {
             state = Failed;
 
-            if (! reconnect)
+            if (! isLive)
             {
                 idleUntilStopped();
                 break;
@@ -346,9 +384,9 @@ void StreamReader::run()
         if (threadShouldExit())
             break;
 
-        if (! reconnect)
+        if (! isLive)
         {
-            // Podcast episode: play once, then stay idle (no looping).
+            // File or episode: play once, then stay idle (no looping).
             state = gotData ? Finished : Failed;
             idleUntilStopped();
             break;
@@ -363,15 +401,248 @@ void StreamReader::run()
 }
 
 //==============================================================================
+// Deck
+//==============================================================================
+Deck::~Deck()
+{
+    reader.stop();
+}
+
+juce::String Deck::getSource() const
+{
+    const juce::ScopedLock sl (control);
+    return source;
+}
+
+juce::String Deck::getTitle() const
+{
+    const juce::ScopedLock sl (control);
+    return title;
+}
+
+double Deck::positionLocked() const
+{
+    if (sampleRate <= 0.0)
+        return startOffset;
+
+    return startOffset + (double) ring.getReadPos() / sampleRate * runTempo;
+}
+
+double Deck::getPositionSeconds() const
+{
+    const juce::ScopedLock sl (control);
+    return positionLocked();
+}
+
+void Deck::restartAt (double startSeconds, double tempo, bool shouldPlay)
+{
+    reader.stop();
+
+    {
+        const juce::SpinLock::ScopedLockType sl (audioLock);
+        ring.setCapacity (juce::jmax (4096, (int) (sampleRate * 6.0)));
+        primed = false;
+        phase = 0.0;
+        wantPlay = shouldPlay;
+    }
+
+    startOffset = startSeconds;
+    runTempo = tempo;
+    pendingTempo = tempo;
+    pendingTicks = 0;
+    prebuffer = juce::jmax (1, (int) (sampleRate * (live.load() ? 1.0 : 0.3)));
+
+    if (shouldPlay && source.isNotEmpty() && sampleRate > 0.0)
+        reader.begin (source, live.load(), sampleRate, startOffset, runTempo);
+}
+
+void Deck::prepare (double sr)
+{
+    const juce::ScopedLock sl (control);
+
+    if (sr != sampleRate)
+    {
+        const double pos = positionLocked();
+        sampleRate = sr;
+        restartAt (live.load() ? 0.0 : pos, runTempo, wantPlay.load());
+    }
+    else if (wantPlay.load() && ! reader.isThreadRunning())
+    {
+        restartAt (live.load() ? 0.0 : positionLocked(), runTempo, true);
+    }
+}
+
+void Deck::start (const juce::String& src, const juce::String& newTitle, bool isLive,
+                  double startSeconds, double tempo)
+{
+    const juce::ScopedLock sl (control);
+
+    wantPlay = false;   // keep the audio thread quiet while we switch
+    source = src.trim();
+    title = newTitle;
+    live = isLive;
+
+    restartAt (isLive ? 0.0 : startSeconds, isLive ? 1.0 : tempo, source.isNotEmpty());
+}
+
+void Deck::stop()
+{
+    const juce::ScopedLock sl (control);
+    wantPlay = false;
+    reader.stop();
+    primed = false;
+}
+
+void Deck::updateTempo (bool keepPitch, double speed)
+{
+    const juce::ScopedLock sl (control);
+
+    if (! wantPlay.load() || live.load() || source.isEmpty())
+        return;
+
+    const int st = reader.getState();
+    if (st == StreamReader::Finished || st == StreamReader::Failed)
+        return;
+
+    // With "keep pitch" the speed is done by ffmpeg, which has to be restarted
+    // (at the current position) when the speed changes. Without it, the audio
+    // thread resamples, so ffmpeg always runs at normal speed.
+    const double wanted = keepPitch ? speed : 1.0;
+
+    if (std::abs (wanted - runTempo) < 0.005)
+    {
+        pendingTempo = runTempo;
+        pendingTicks = 0;
+        return;
+    }
+
+    if (std::abs (wanted - pendingTempo) > 0.001)
+    {
+        pendingTempo = wanted;   // still changing: wait until it settles
+        pendingTicks = 0;
+        return;
+    }
+
+    if (++pendingTicks < 2)
+        return;
+
+    restartAt (positionLocked(), wanted, true);
+}
+
+void Deck::mix (float* left, float* right, int numSamples, float targetGain,
+                double speed, bool keepPitch)
+{
+    const juce::SpinLock::ScopedTryLockType lock (audioLock);
+
+    if (! lock.isLocked() || ! wantPlay.load())
+    {
+        lastGain = targetGain;
+        return;
+    }
+
+    const bool finished = reader.getState() == StreamReader::Finished;
+    const juce::int64 avail = ring.readable();
+
+    if (finished && avail <= 1)
+    {
+        primed = false;   // reached the end of the file / episode
+        return;
+    }
+
+    if (! primed.load())
+    {
+        if (avail >= (juce::int64) prebuffer.load() || finished)
+            primed = true;
+        else
+            return;
+    }
+
+    // Live decks and "keep pitch" decks read the buffer at normal speed.
+    // Otherwise the buffer is read faster/slower, which also shifts the pitch.
+    const bool tape = ! live.load() && ! keepPitch;
+    const double step = tape ? juce::jlimit (0.5, 2.0, speed) : 1.0;
+    const juce::int64 needed = (juce::int64) std::ceil ((double) numSamples * step) + 2;
+
+    if (avail < needed && ! finished)
+    {
+        primed = false;   // underrun: go silent and re-buffer
+        return;
+    }
+
+    float g = lastGain;
+    const float dg = (targetGain - lastGain) / (float) numSamples;
+    double ph = phase;
+    juce::int64 consumed = 0;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        if (consumed + 1 >= avail)
+            break;
+
+        float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
+        ring.frameAt (consumed, l0, r0);
+        ring.frameAt (consumed + 1, l1, r1);
+
+        const float f = (float) ph;
+        g += dg;
+
+        left[i] += (l0 + (l1 - l0) * f) * g;
+        if (right != nullptr)
+            right[i] += (r0 + (r1 - r0) * f) * g;
+
+        ph += step;
+        const juce::int64 whole = (juce::int64) ph;
+        ph -= (double) whole;
+        consumed += whole;
+    }
+
+    ring.advance (consumed);
+    phase = ph;
+    lastGain = targetGain;
+}
+
+//==============================================================================
 // NetRadioProcessor
 //==============================================================================
 juce::AudioProcessorValueTreeState::ParameterLayout NetRadioProcessor::createLayout()
 {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
+    for (int i = 1; i <= kNumDecks; ++i)
+    {
+        const juce::String n (i);
+
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "vol" + n, 1 },
+            "Channel " + n + " Volume",
+            juce::NormalisableRange<float> (-60.0f, 12.0f, 0.1f),
+            0.0f,
+            juce::AudioParameterFloatAttributes().withLabel ("dB")));
+
+        juce::NormalisableRange<float> speedRange (0.5f, 2.0f, 0.01f);
+        speedRange.setSkewForCentre (1.0f);
+
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "speed" + n, 1 },
+            "Channel " + n + " Speed",
+            speedRange,
+            1.0f,
+            juce::AudioParameterFloatAttributes().withLabel ("x")));
+
+        layout.add (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { "mute" + n, 1 },
+            "Channel " + n + " Mute",
+            false));
+
+        layout.add (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { "keep" + n, 1 },
+            "Channel " + n + " Keep Pitch",
+            true));
+    }
+
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        juce::ParameterID { "volume", 1 },
-        "Volume",
+        juce::ParameterID { "master", 1 },
+        "Master Volume",
         juce::NormalisableRange<float> (-60.0f, 12.0f, 0.1f),
         0.0f,
         juce::AudioParameterFloatAttributes().withLabel ("dB")));
@@ -383,13 +654,29 @@ NetRadioProcessor::NetRadioProcessor()
     : juce::AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "STATE", createLayout())
 {
-    storage.assign (2, 0.0f);
-    volumeDb = apvts.getRawParameterValue ("volume");
+    for (int i = 0; i < kNumDecks; ++i)
+    {
+        const juce::String n (i + 1);
+        volumeParam[i] = apvts.getRawParameterValue ("vol" + n);
+        speedParam[i]  = apvts.getRawParameterValue ("speed" + n);
+        muteParam[i]   = apvts.getRawParameterValue ("mute" + n);
+        keepParam[i]   = apvts.getRawParameterValue ("keep" + n);
+    }
+
+    masterParam = apvts.getRawParameterValue ("master");
+
+    startTimer (250);
 }
 
 NetRadioProcessor::~NetRadioProcessor()
 {
-    reader.stop();
+    stopTimer();
+}
+
+void NetRadioProcessor::timerCallback()
+{
+    for (int i = 0; i < kNumDecks; ++i)
+        decks[(size_t) i].updateTempo (keepParam[i]->load() > 0.5f, (double) speedParam[i]->load());
 }
 
 bool NetRadioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -397,67 +684,28 @@ bool NetRadioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) cons
     return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
 }
 
-void NetRadioProcessor::restartLocked()
+void NetRadioProcessor::startDeck (int index, const juce::String& source,
+                                   const juce::String& title, bool live)
 {
-    reader.stop();
+    if (! juce::isPositiveAndBelow (index, kNumDecks))
+        return;
 
-    {
-        const juce::SpinLock::ScopedLockType sl (audioLock);
-        const int capacity = juce::jmax (1024, (int) (currentSampleRate * 6.0));
-        storage.assign ((size_t) capacity * 2, 0.0f);
-        fifo.setTotalSize (capacity);
-        fifo.reset();
-        primed = false;
-    }
+    const bool keep = keepParam[index]->load() > 0.5f;
+    const double tempo = (! live && keep) ? (double) speedParam[index]->load() : 1.0;
 
-    if (wantPlay.load() && currentUrl.isNotEmpty() && currentSampleRate > 0.0)
-        reader.begin (currentUrl, currentSampleRate, currentLive);
+    decks[(size_t) index].start (source, title, live, 0.0, tempo);
 }
 
-void NetRadioProcessor::startStream (const juce::String& url, const juce::String& title, bool live)
+void NetRadioProcessor::stopDeck (int index)
 {
-    const juce::ScopedLock sl (control);
-    currentUrl = url.trim();
-    currentTitle = title;
-    currentLive = live;
-    wantPlay = currentUrl.isNotEmpty();
-    restartLocked();
-}
-
-void NetRadioProcessor::stopStream()
-{
-    const juce::ScopedLock sl (control);
-    wantPlay = false;
-    reader.stop();
-    primed = false;
-}
-
-juce::String NetRadioProcessor::getUrl() const
-{
-    const juce::ScopedLock sl (control);
-    return currentUrl;
-}
-
-juce::String NetRadioProcessor::getTitle() const
-{
-    const juce::ScopedLock sl (control);
-    return currentTitle;
+    if (juce::isPositiveAndBelow (index, kNumDecks))
+        decks[(size_t) index].stop();
 }
 
 void NetRadioProcessor::prepareToPlay (double sampleRate, int)
 {
-    const juce::ScopedLock sl (control);
-    prebufferFrames = juce::jmax (1, (int) sampleRate);   // ~1 second before playback starts
-
-    if (sampleRate != currentSampleRate)
-    {
-        currentSampleRate = sampleRate;
-        restartLocked();
-    }
-    else if (wantPlay.load() && ! reader.isThreadRunning())
-    {
-        restartLocked();
-    }
+    for (auto& d : decks)
+        d.prepare (sampleRate);
 }
 
 void NetRadioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -469,48 +717,23 @@ void NetRadioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     if (numSamples == 0 || buffer.getNumChannels() == 0)
         return;
 
-    const juce::SpinLock::ScopedTryLockType lock (audioLock);
-    if (! lock.isLocked() || ! wantPlay.load())
-        return;
+    float* left = buffer.getWritePointer (0);
+    float* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : nullptr;
 
-    const int ready = fifo.getNumReady();
-
-    if (! primed.load())
+    for (int i = 0; i < kNumDecks; ++i)
     {
-        if (ready >= prebufferFrames.load())
-            primed = true;
-        else
-            return;
+        const bool muted = muteParam[i]->load() > 0.5f;
+        const float gain = muted ? 0.0f
+                                 : juce::Decibels::decibelsToGain (volumeParam[i]->load(), -59.5f);
+
+        decks[(size_t) i].mix (left, right, numSamples, gain,
+                               (double) speedParam[i]->load(),
+                               keepParam[i]->load() > 0.5f);
     }
 
-    if (ready < numSamples)
-    {
-        primed = false;   // underrun (or end of an episode): go silent and re-buffer
-        return;
-    }
-
-    int s1 = 0, n1 = 0, s2 = 0, n2 = 0;
-    fifo.prepareToRead (numSamples, s1, n1, s2, n2);
-
-    const float gain = juce::Decibels::decibelsToGain (volumeDb->load());
-    auto* left  = buffer.getWritePointer (0);
-    auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : nullptr;
-
-    auto copyBlock = [&] (int start, int count, int dest)
-    {
-        for (int i = 0; i < count; ++i)
-        {
-            left[dest + i] = storage[(size_t) (start + i) * 2] * gain;
-            if (right != nullptr)
-                right[dest + i] = storage[(size_t) (start + i) * 2 + 1] * gain;
-        }
-    };
-
-    copyBlock (s1, n1, 0);
-    if (n2 > 0)
-        copyBlock (s2, n2, n1);
-
-    fifo.finishedRead (n1 + n2);
+    const float master = juce::Decibels::decibelsToGain (masterParam->load(), -59.5f);
+    buffer.applyGainRamp (0, numSamples, lastMaster, master);
+    lastMaster = master;
 }
 
 juce::AudioProcessorEditor* NetRadioProcessor::createEditor()
@@ -521,12 +744,16 @@ juce::AudioProcessorEditor* NetRadioProcessor::createEditor()
 void NetRadioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
+
+    for (int i = 0; i < kNumDecks; ++i)
     {
-        const juce::ScopedLock sl (control);
-        state.setProperty ("url", currentUrl, nullptr);
-        state.setProperty ("title", currentTitle, nullptr);
-        state.setProperty ("live", currentLive, nullptr);
-        state.setProperty ("play", wantPlay.load(), nullptr);
+        const juce::String key = "d" + juce::String (i);
+        auto& d = decks[(size_t) i];
+
+        state.setProperty (key + "url", d.getSource(), nullptr);
+        state.setProperty (key + "title", d.getTitle(), nullptr);
+        state.setProperty (key + "live", d.isLive(), nullptr);
+        state.setProperty (key + "play", d.isWanted(), nullptr);
     }
 
     if (auto xml = state.createXml())
@@ -542,21 +769,28 @@ void NetRadioProcessor::setStateInformation (const void* data, int sizeInBytes)
             auto tree = juce::ValueTree::fromXml (*xml);
             apvts.replaceState (tree);
 
-            const juce::String url = tree.getProperty ("url").toString();
-            const juce::String title = tree.getProperty ("title").toString();
-            const bool live = (bool) tree.getProperty ("live", true);
-            const bool play = (bool) tree.getProperty ("play", false);
+            for (int i = 0; i < kNumDecks; ++i)
+            {
+                const juce::String key = "d" + juce::String (i);
 
-            if (url.isNotEmpty() && play)
-            {
-                startStream (url, title, live);
-            }
-            else
-            {
-                const juce::ScopedLock sl (control);
-                currentUrl = url;
-                currentTitle = title;
-                currentLive = live;
+                const juce::String url = tree.getProperty (key + "url").toString();
+                const juce::String title = tree.getProperty (key + "title").toString();
+                const bool live = (bool) tree.getProperty (key + "live", true);
+                const bool play = (bool) tree.getProperty (key + "play", false);
+
+                if (url.isEmpty())
+                    continue;
+
+                if (play)
+                {
+                    startDeck (i, url, title, live);
+                }
+                else
+                {
+                    // Remember the source (so Play works) without starting it.
+                    startDeck (i, url, title, live);
+                    stopDeck (i);
+                }
             }
         }
     }
